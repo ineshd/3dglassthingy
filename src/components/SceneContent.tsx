@@ -1,18 +1,16 @@
 "use client";
 
 import { extend, useFrame, useThree } from "@react-three/fiber";
-import { useRef, useEffect, useState, useCallback } from "react";
+import { Text as TroikaText } from "troika-three-text";
+
+extend({ TroikaText });
+import React, { useRef, useEffect, useState, useCallback, memo } from "react";
 import * as THREE from 'three';
-import { Text } from 'troika-three-text'
 import { sectionData, panelPages } from './sectionData';
 import SelectorObject from "./SelectorObject";
 import { dispatch, CAMERA_CONFIGS, TRANSITION_CONFIG, FOVController, CameraTransitionController } from "./utils";
 import type { SceneContentProps } from "./types";
 
-extend({ Text });
-
-// Wrapper component to use lowercase 'text'
-const TextWrapper = (props: any) => <Text {...props} />;
 
 interface EventHandlers {
   init: Array<(event: unknown) => void>;
@@ -26,16 +24,107 @@ interface EventHandlers {
   update: Array<(event: unknown) => void>;
   [key: string]: Array<(event: unknown) => void>;
 }
-const text =
-  "Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.";
+"Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur. Excepteur sint occaecat cupidatat non proident, sunt in culpa qui officia deserunt mollit anim id est laborum.";
+
+interface PageTransitionState {
+  stage: 'idle' | 'leaving' | 'entering';
+  prevPage: number | null;
+  nextPage: number | null;
+  progress: number; // base timeline 0..1 (before per-item delay)
+}
+
+const easeOutExpo = (x: number) => (x <= 0 ? 0 : (x >= 1 ? 1 : 1 - Math.pow(2, -10 * x)));
+
+interface AnimatedTextProps {
+  page: number;
+  pageTransition: React.MutableRefObject<PageTransitionState>;
+  baseX: number;
+  perItemDelay: number;
+  travelDistance: number;
+  phase: 'static' | 'leaving' | 'entering';
+}
+
+const AnimatedText = memo(({ page, pageTransition, baseX, perItemDelay, travelDistance, phase: initialPhase }: AnimatedTextProps) => {
+  const textRef = useRef<any>(null);
+  const cfg = panelPages[page];
+
+  // Force initial position before first paint to prevent flicker
+  React.useLayoutEffect(() => {
+    if (textRef.current && initialPhase === 'entering') {
+      textRef.current.position.y = -30;
+      textRef.current.sync?.();
+    }
+  }, [initialPhase]);
+
+  useFrame(() => {
+    if (!textRef.current || !cfg) return;
+
+    const current = pageTransition.current;
+    const spacingMultiplier = cfg.spacingMultiplier ?? 1;
+    const xSpacing = 2 * spacingMultiplier;
+    const actualCount = cfg.sections.length;
+    const half = (actualCount - 1) / 2;
+    const firstSlot = 0;
+    const firstXPosition = baseX - (firstSlot - half) * xSpacing;
+
+    let yOffset = -3.5;
+    let phase = 'static';
+
+    if (current.stage === 'leaving' && current.prevPage === page) {
+      phase = 'leaving';
+    } else if (current.nextPage === page) {
+      // Handle both 'entering' stage and pre-mounting during 'leaving' stage
+      phase = 'entering';
+    }
+
+    if (phase === 'leaving') {
+      const localStart = firstSlot * perItemDelay;
+      const localT = Math.min(Math.max(current.progress - localStart, 0) / 1, 1);
+      const eased = easeOutExpo(localT);
+      yOffset -= eased * travelDistance;
+    } else if (phase === 'entering') {
+      const reverseSlot = (cfg.sections.length - 1) - firstSlot;
+      const localStart = reverseSlot * perItemDelay;
+      // Only progress animation if we are actually in the entering stage
+      const effectiveProgress = current.stage === 'entering' ? current.progress : 0;
+      const localT = Math.min(Math.max(effectiveProgress - localStart, 0) / 1, 1);
+      const eased = easeOutExpo(localT);
+      yOffset -= (travelDistance - eased * travelDistance);
+    }
+
+    textRef.current.position.set(firstXPosition, yOffset, 1.5677690505981445 - 3);
+    // Force sync if needed, though usually automatic in R3F loop
+    // textRef.current.sync(); 
+  });
+
+  if (!cfg) return null;
+
+  return (
+    // @ts-ignore
+    <troikaText
+      ref={textRef}
+      text={cfg.label}
+      fontSize={2}
+      font="./Montserrat-Bold.ttf"
+      anchorX="center"
+      anchorY="middle"
+      maxWidth={100}
+      depthOffset={0}
+      color="white"
+      frustumCulled={false}
+      material-depthWrite={false} // Prevent z-fighting
+      position={[0, -30, 1.5677690505981445 - 3]} // Start off-screen to match entering animation
+    />
+  );
+});
 
 // Component to handle the 3D scene content
-export default function SceneContent({ 
-  sceneData, 
-  cameraData, 
-  scripts, 
-  onInit, 
-  onSectionSelect, 
+export default function SceneContent({
+  sceneData,
+  cameraData,
+  scripts,
+  onInit,
+  onSectionSelect,
   selectedSection: parentSelectedSection,
   pageIndex,
   isMobile,
@@ -59,12 +148,6 @@ export default function SceneContent({
   // Compute isTransitioning from the transition controller
   const isTransitioning = transitionController.current.isCurrentlyTransitioning() || transitionState;
   // Page transition state
-  interface PageTransitionState {
-    stage: 'idle' | 'leaving' | 'entering';
-    prevPage: number | null;
-    nextPage: number | null;
-    progress: number; // base timeline 0..1 (before per-item delay)
-  }
   const pageTransition = useRef<PageTransitionState>({ stage: 'idle', prevPage: null, nextPage: null, progress: 0 });
   const currentPageRef = useRef(pageIndex);
   const lastRequestedRef = useRef(pageIndex);
@@ -72,7 +155,6 @@ export default function SceneContent({
   const perItemDelay = 0.02; // faster stagger
   const travelDistance = 25; // travel distance retained
   const baseDuration = 0.6; // shorter duration per panel
-  const easeOutExpo = (x: number) => (x <= 0 ? 0 : (x >= 1 ? 1 : 1 - Math.pow(2, -10 * x)));
 
   // Get geometry from pool or create new clone
   const getGeometryForSelector = useCallback((key: string): THREE.BufferGeometry | undefined => {
@@ -106,13 +188,13 @@ export default function SceneContent({
       // Clear the queue and load the last requested category immediately
       pageQueueRef.current = [];
       lastRequestedRef.current = pageIndex;
-      
+
       // If currently transitioning, interrupt and start new transition
       if (pageTransition.current.stage !== 'idle') {
         // Reset transition state
         pageTransition.current = { stage: 'idle', prevPage: currentPageRef.current, nextPage: null, progress: 0 };
       }
-      
+
       // Start transition to the new page immediately
       if (pageIndex !== currentPageRef.current) {
         pageTransition.current = { stage: 'leaving', prevPage: currentPageRef.current, nextPage: pageIndex, progress: 0 };
@@ -196,7 +278,7 @@ export default function SceneContent({
       console.log('Starting camera follow transition');
     }
   }, [isMobile, sliderSelectedSection, selectorGeometry, camera, fovController, onTransitionChange, isTransitioning, pageIndex]);  // Pre-generate random rotations once (skip first object)
-  const [randomRotations] = useState(() => 
+  const [randomRotations] = useState(() =>
     Array.from({ length: 11 }, (_, i) => {
       if (i === 0) {
         // Keep original rotation for the first (clickable) object
@@ -209,7 +291,7 @@ export default function SceneContent({
       ] as [number, number, number];
     })
   );
-  
+
   const eventsRef = useRef<EventHandlers>({
     init: [],
     start: [],
@@ -320,7 +402,7 @@ export default function SceneContent({
     if (!sceneData || !cameraData || isLoaded) return;
 
     const loader = new THREE.ObjectLoader();
-    
+
     try {
       // Load scene
       const loadedScene = loader.parse(sceneData);
@@ -353,20 +435,20 @@ export default function SceneContent({
       if (camera && loadedCamera) {
         // Copy camera properties from loaded camera
         camera.copy(loadedCamera);
-        
+
         // Apply sideview camera transformation matrix
         const sideviewMatrix = new THREE.Matrix4().fromArray(CAMERA_CONFIGS.sideview.matrix);
         camera.matrix.copy(sideviewMatrix);
         camera.matrix.decompose(camera.position, camera.quaternion, camera.scale);
-        
+
         // Update the FOV controller with initial base FOV
         fovController?.setBaseFOV(CAMERA_CONFIGS.sideview.fov);
-        
+
         const canvas = renderer.domElement;
         const currentAspect = canvas.clientWidth / canvas.clientHeight;
         fovController?.setAspect(currentAspect);
         fovController?.applyToCamera(camera);
-        
+
         console.log('Camera initialized to sideview position and rotation:', camera.position, camera.rotation);
       }
 
@@ -383,7 +465,7 @@ export default function SceneContent({
 
         for (const uuid in scripts) {
           const object = scene.getObjectByProperty('uuid', uuid);
-          
+
           if (!object) {
             console.warn('ThreePlayer: Script without object.', uuid);
             continue;
@@ -409,7 +491,7 @@ export default function SceneContent({
             try {
               // eslint-disable-next-line @typescript-eslint/no-implied-eval, @typescript-eslint/no-unsafe-call -- Script execution is intentional for Three.js scene scripts
               const functions = (new Function(
-                scriptWrapParams, 
+                scriptWrapParams,
                 script.source + '\nreturn ' + scriptWrapResult + ';'
               ).bind(object as unknown))(null, renderer, scene, camera) as Record<string, (event: unknown) => void>;
 
@@ -432,11 +514,11 @@ export default function SceneContent({
       }
 
       setIsLoaded(true);
-      
+
       // Dispatch init events
       dispatch(eventsRef.current.init, []);
       dispatch(eventsRef.current.start, []);
-      
+
       if (onInit) onInit();
 
     } catch (error) {
@@ -449,14 +531,14 @@ export default function SceneContent({
     if (!isLoaded) return;
 
     const time = performance.now();
-    
+
     // Frame rate limiting to 30 FPS
     const targetFPS = 30;
     const interval = 1000 / targetFPS;
     if (time - timeRef.current.prevTime < interval) {
       return; // Skip this frame
     }
-    
+
     if (timeRef.current.startTime === 0) {
       timeRef.current.startTime = time;
       timeRef.current.prevTime = time;
@@ -484,28 +566,28 @@ export default function SceneContent({
     timeRef.current.prevTime = time;
 
     // Page transition progression
-  if (pageTransition.current.stage !== 'idle') {
+    if (pageTransition.current.stage !== 'idle') {
       const state = pageTransition.current;
       const deltaSec = 1 / 30; // fixed due to fps cap
       state.progress += deltaSec / baseDuration;
       const prevCfg = state.prevPage != null ? panelPages[state.prevPage] : undefined;
       const nextCfg = state.nextPage != null ? panelPages[state.nextPage] : undefined;
-  const prevCount = prevCfg?.sections.length ?? 0;
-  const nextCount = nextCfg?.sections.length ?? 0;
+      const prevCount = prevCfg?.sections.length ?? 0;
+      const nextCount = nextCfg?.sections.length ?? 0;
       const prevSpan = (prevCount - 1) * perItemDelay + 1; // last item's end time relative to base
       const nextSpan = (nextCount - 1) * perItemDelay + 1;
       if (state.stage === 'leaving' && state.progress >= prevSpan) {
         state.stage = 'entering';
         state.progress = 0;
       } else if (state.stage === 'entering' && state.progress >= nextSpan) {
-    // Finalize current page
-    currentPageRef.current = state.nextPage ?? currentPageRef.current;
-    state.stage = 'idle';
-    state.prevPage = currentPageRef.current;
-    state.nextPage = null;
-    state.progress = 0;
-    // Immediately start next if queued
-    startNextTransition();
+        // Finalize current page
+        currentPageRef.current = state.nextPage ?? currentPageRef.current;
+        state.stage = 'idle';
+        state.prevPage = currentPageRef.current;
+        state.nextPage = null;
+        state.progress = 0;
+        // Immediately start next if queued
+        startNextTransition();
       }
       forceRerender(v => v + 1);
     }
@@ -514,7 +596,7 @@ export default function SceneContent({
   // Event handlers
   useEffect(() => {
     const currentEvents = eventsRef.current;
-    
+
     const handleKeyDown = (event: KeyboardEvent) => {
       dispatch(currentEvents.keydown, event);
     };
@@ -548,7 +630,7 @@ export default function SceneContent({
         document.removeEventListener('pointerdown', handlePointerDown);
         document.removeEventListener('pointerup', handlePointerUp);
         document.removeEventListener('pointermove', handlePointerMove);
-        
+
         dispatch(currentEvents.stop, []);
       };
     }
@@ -559,23 +641,28 @@ export default function SceneContent({
       {/* Replace the original selector with a transmission material version */}
       {selectorGeometry && (() => {
         const current = pageTransition.current;
-  const baseX = 0.853598594665527;
-        const pagesToRender: Array<{page: number; phase: 'static' | 'leaving' | 'entering';}> = [];
+        const baseX = 0.853598594665527;
+        const pagesToRender: Array<{ page: number; phase: 'static' | 'leaving' | 'entering'; }> = [];
+
         if (current.stage === 'idle') {
           pagesToRender.push({ page: currentPageRef.current, phase: 'static' });
         } else {
           if (current.stage === 'leaving' && current.prevPage != null) pagesToRender.push({ page: current.prevPage, phase: 'leaving' });
-          if (current.stage === 'entering' && current.nextPage != null) pagesToRender.push({ page: current.nextPage, phase: 'entering' });
+          if (current.nextPage != null) pagesToRender.push({ page: current.nextPage, phase: 'entering' });
         }
+
         return pagesToRender.flatMap(({ page, phase }) => {
           const cfg = panelPages[page];
           if (!cfg) return [];
+
           const spacingMultiplier = cfg.spacingMultiplier ?? 1;
           const xSpacing = 2 * spacingMultiplier;
           const actualCount = cfg.sections.length;
-          const half = (actualCount - 1) / 2; // simple symmetric center around baseX
+          const half = (actualCount - 1) / 2;
           const firstSlot = 0;
           const firstXPosition = baseX - (firstSlot - half) * xSpacing;
+
+          // Text position calculation (not used directly by AnimatedText but good for reference)
           let yOffset = -3.5;
           if (phase === 'leaving') {
             const localStart = firstSlot * perItemDelay;
@@ -585,29 +672,29 @@ export default function SceneContent({
           } else if (phase === 'entering') {
             const reverseSlot = (cfg.sections.length - 1) - firstSlot;
             const localStart = reverseSlot * perItemDelay;
-            const localT = Math.min(Math.max(current.progress - localStart, 0) / 1, 1);
+            const effectiveProgress = current.stage === 'entering' ? current.progress : 0;
+            const localT = Math.min(Math.max(effectiveProgress - localStart, 0) / 1, 1);
             const eased = easeOutExpo(localT);
             yOffset -= (travelDistance - eased * travelDistance);
           }
-          const textProps = {
-            key: `text-${page}`,
-            text: cfg.label,
-            fontSize: 2,                 // roughly comparable to size in Text3D
-            font: "./Montserrat-Bold.ttf", // path to font file
-            anchorX: "center",             // optional; aligns horizontally
-            anchorY: "middle",             // optional; aligns vertically
-            maxWidth: Infinity,          // optional; control wrapping
-            depthOffset: 0,              // optional; for z-fighting control
-            position: [firstXPosition, yOffset, 1.5677690505981445 - 3] as [number, number, number]
-          };
+
           const textElement = (
-            <text {...(textProps as any)} />
+            <AnimatedText
+              key={`text-${page}`}
+              page={page}
+              pageTransition={pageTransition}
+              baseX={baseX}
+              perItemDelay={perItemDelay}
+              travelDistance={travelDistance}
+              phase={phase}
+            />
           );
+
           const selectors = cfg.sections.map((section, slot) => {
             const i = section.index;
-            // Center this page's items around the virtual 10-wide center
             const xPosition = baseX - (slot - half) * xSpacing;
             let yOffset = -0.09537577629089355;
+
             if (phase === 'leaving') {
               const localStart = slot * perItemDelay;
               const localT = Math.min(Math.max(current.progress - localStart, 0) / 1, 1);
@@ -616,22 +703,21 @@ export default function SceneContent({
             } else if (phase === 'entering') {
               const reverseSlot = (cfg.sections.length - 1) - slot;
               const localStart = reverseSlot * perItemDelay;
-              const localT = Math.min(Math.max(current.progress - localStart, 0) / 1, 1);
+              const effectiveProgress = current.stage === 'entering' ? current.progress : 0;
+              const localT = Math.min(Math.max(effectiveProgress - localStart, 0) / 1, 1);
               const eased = easeOutExpo(localT);
               yOffset -= (travelDistance - eased * travelDistance);
             }
+
             let clickHandler: ((sectionInfo?: any) => void) | undefined;
             if (i === 0) {
               clickHandler = () => {
                 if (isInIntroView) {
-                  // End experience: hide slider and return to start
                   setIsExperienceStarted?.(false);
                   transitionToSideviewCamera();
                 } else {
-                  // Start experience: show slider and go to first element
                   setIsExperienceStarted?.(true);
                   transitionToIntroCamera();
-                  // Set slider to first content section to trigger animation
                   const pageCfg = panelPages[pageIndex];
                   const firstContentSection = pageCfg?.sections?.find(s => s.index !== 0);
                   onSliderSelect?.(firstContentSection?.index ?? null);
@@ -640,9 +726,11 @@ export default function SceneContent({
             } else {
               clickHandler = (sectionInfo) => showSectionDetails(i);
             }
+
             const isHidden = false;
             const isSelected = selectedSection === i;
             const forceHovered = sliderSelectedSection === i;
+
             return (
               <SelectorObject
                 key={`page-${page}-i-${i}`}
@@ -662,10 +750,8 @@ export default function SceneContent({
               />
             );
           });
-          return [
-            textElement,
-            ...selectors
-          ];
+
+          return [textElement, ...selectors];
         });
       })()}
     </>
